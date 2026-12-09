@@ -1,0 +1,21 @@
+# Source PDFs & Python environment (too large / copyrighted for Git)
+*.pdf
+.venv/
+__pycache__/
+*.pyc
+scratch*/
+
+# Intermediate generated pipeline data (packaged copies live in android/app/src/main/assets/)
+data/
+models/
+
+# Android / Gradle build & IDE artifacts
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+*.apk
+*.aab
+*.iml
+.DS_Store
