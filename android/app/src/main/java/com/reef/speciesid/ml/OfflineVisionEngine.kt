@@ -6,8 +6,11 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.Log
 import com.reef.speciesid.model.NormalizedBox
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.FloatBuffer
 import kotlin.math.abs
 import kotlin.math.max
@@ -15,35 +18,86 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 class OfflineVisionEngine(private val context: Context) : AutoCloseable {
+
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val session: OrtSession by lazy {
-        val modelBytes = context.assets.open("models/mobileclip_s0_image.onnx").use { it.readBytes() }
+
+    /**
+     * Two DINOv2 sizes, opened lazily and kept apart. Their embeddings are different
+     * spaces, so the caller must pick the matching index as well (SpeciesRepository
+     * stores both, 384-d and 768-d, and refuses to mix them).
+     *
+     *   S/14 fp16  44 MB   baseline, ~1.2 s for a 63-box tap search
+     *   B/14 fp16 173 MB   opt-in "high precision": cleaner held-out top-1 (57.0% vs
+     *                      50.7%) at roughly 4x the encode cost
+     *
+     * fp16 rather than int8: quantising DINOv2 collapses its embeddings (measured
+     * 16.7% top-1 vs 49.0% for fp16), because LayerNorm and attention are extremely
+     * sensitive to weight rounding.
+     */
+    private val sessions = HashMap<String, OrtSession>()
+    private val inputNames = HashMap<String, String>()
+
+    private fun assetFor(highPrecision: Boolean): String =
+        if (highPrecision) "models/dinov2b_fp16.onnx" else "models/dinov2s_fp16.onnx"
+
+    fun embeddingDim(highPrecision: Boolean): Int = if (highPrecision) 768 else 384
+
+    /** True when the high-precision weights are actually packaged in this build. */
+    fun hasHighPrecision(): Boolean =
+        runCatching { context.assets.openFd(assetFor(true)).close() }.isSuccess
+
+    private fun sessionFor(highPrecision: Boolean): OrtSession = synchronized(sessions) {
+        val key = assetFor(highPrecision)
+        sessions[key]?.let { return it }
+        // Only the requested model is ever loaded: B is 173 MB of weights the fast
+        // path never touches, and reading it at startup would add seconds to launch.
+        //
+        // It has to go to a file rather than through readBytes(): a 173 MB byte[] does
+        // not fit the Java heap (the emulator's 192 MB limit throws OutOfMemoryError),
+        // and even where it fits, ORT would then hold a second copy. From a path ORT
+        // mmaps the weights, so the cost stays in native memory.
+        val modelFile = try {
+            extractAsset(key)
+        } catch (e: Exception) {
+            error("assets 中缺少 $key，无法切换精度模式")
+        }
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(4)
         }
-        env.createSession(modelBytes, opts)
+        val created = env.createSession(modelFile.absolutePath, opts)
+        sessions[key] = created
+        inputNames[key] = created.inputNames.first()
+        created
     }
 
-    private val promptVecs: Pair<FloatArray, FloatArray>? by lazy {
-        try {
-            val raw = context.assets.open("models/creature_prompt_vecs.json").bufferedReader().use { it.readText() }
-            val json = JSONObject(raw)
-            val fgArr = json.getJSONArray("foreground")
-            val bgArr = json.getJSONArray("background")
-            val fg = FloatArray(fgArr.length()) { fgArr.getDouble(it).toFloat() }
-            val bg = FloatArray(bgArr.length()) { bgArr.getDouble(it).toFloat() }
-            fg to bg
-        } catch (_: Exception) {
-            null
+    /**
+     * Copies an asset to internal storage once, keyed by length so an app update with
+     * a different model re-extracts it. Assets are stored uncompressed (see
+     * androidResources.noCompress), so openFd() reports the real length.
+     */
+    private fun extractAsset(asset: String): File {
+        val dir = File(context.filesDir, "models").apply { mkdirs() }
+        val target = File(dir, asset.substringAfterLast('/'))
+        val length = context.assets.openFd(asset).use { it.length }
+        if (!target.exists() || target.length() != length) {
+            context.assets.open(asset).use { input ->
+                FileOutputStream(target).use { out -> input.copyTo(out, 256 * 1024) }
+            }
+            Log.d("BlueDex", "extracted $asset -> ${target.absolutePath} (${length / 1024 / 1024} MB)")
         }
+        return target
     }
 
     fun encode(
         bitmap: Bitmap,
         cropBox: NormalizedBox? = null,
         enhanceUnderwater: Boolean = true,
-        inputSize: Int = 256
+        inputSize: Int = 224,
+        highPrecision: Boolean = false
     ): FloatArray {
+        // Callers that encode many crops of one frame must pre-enhance once and pass
+        // enhanceUnderwater = false; the enhancer walks every pixel, so doing it 147
+        // times per tap was the single largest cost in the search loop.
         val working = if (enhanceUnderwater) UnderwaterEnhancer.enhance(bitmap) else bitmap
         val region = if (cropBox != null) cropNormalized(working, cropBox) else working
         val cropped = centerCropSquare(region)
@@ -54,33 +108,45 @@ class OfflineVisionEngine(private val context: Context) : AutoCloseable {
         val pixels = IntArray(hw)
         resized.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
 
+        // DINOv2 uses the standard ImageNet normalisation, unlike MobileCLIP's plain
+        // 0..1 scaling. Getting this wrong is silently catastrophic: the embeddings
+        // still look normalised but the species ranking degrades to noise.
+        val meanR = 0.485f; val meanG = 0.456f; val meanB = 0.406f
+        val stdR = 0.229f; val stdG = 0.224f; val stdB = 0.225f
         for (i in 0 until hw) {
             val p = pixels[i]
-            floatData[i] = Color.red(p) / 255.0f
-            floatData[hw + i] = Color.green(p) / 255.0f
-            floatData[2 * hw + i] = Color.blue(p) / 255.0f
+            floatData[i] = (Color.red(p) / 255.0f - meanR) / stdR
+            floatData[hw + i] = (Color.green(p) / 255.0f - meanG) / stdG
+            floatData[2 * hw + i] = (Color.blue(p) / 255.0f - meanB) / stdB
         }
 
         val shape = longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
+        val sess = sessionFor(highPrecision)
+        val name = inputNames.getValue(assetFor(highPrecision))
         OnnxTensor.createTensor(env, FloatBuffer.wrap(floatData), shape).use { tensor ->
-            session.run(mapOf("image" to tensor)).use { result ->
-                @Suppress("UNCHECKED_CAST")
-                val raw = (result[0].value as Array<FloatArray>)[0]
+            sess.run(mapOf(name to tensor)).use { result ->
+                // Two output shapes exist: MobileCLIP emitted [batch, dim] directly,
+                // DINOv2 emits last_hidden_state [batch, tokens, dim] whose token 0 is
+                // the CLS embedding. Handle both so a future model swap is a one-liner.
+                val value = result[0].value
+                val raw: FloatArray = when (value) {
+                    is Array<*> -> {
+                        val head = value[0]
+                        if (head is Array<*>) (head[0] as FloatArray) else (head as FloatArray)
+                    }
+                    else -> error("unsupported model output ${value::class.java.name}")
+                }
                 return l2Normalize(raw)
             }
         }
     }
 
     fun foregroundMargin(embedding: FloatArray): Float {
-        val (fg, bg) = promptVecs ?: return 0f
-        var fgDot = 0f
-        var bgDot = 0f
-        val n = min(embedding.size, min(fg.size, bg.size))
-        for (i in 0 until n) {
-            fgDot += embedding[i] * fg[i]
-            bgDot += embedding[i] * bg[i]
-        }
-        return fgDot - bgDot
+        // The old foreground/background probes were text embeddings from MobileCLIP's
+        // text tower, which DINOv2 does not have. Returning 0 keeps the caller's
+        // ranking intact (it is only weighted 0.1) and avoids comparing two different
+        // vector spaces, which would produce a confidently wrong margin.
+        return 0f
     }
 
     /**
@@ -234,6 +300,10 @@ class OfflineVisionEngine(private val context: Context) : AutoCloseable {
     }
 
     override fun close() {
-        session.close()
+        synchronized(sessions) {
+            sessions.values.forEach { runCatching { it.close() } }
+            sessions.clear()
+            inputNames.clear()
+        }
     }
 }

@@ -6,8 +6,10 @@ __pycache__/
 scratch*/
 
 # Intermediate generated pipeline data (packaged copies live in android/app/src/main/assets/)
-data/
-models/
+/data/
+/models/
+# NOTE: android/app/src/main/assets/models/*.onnx ARE tracked (via Git LFS) so a fresh
+# clone can build a self-contained APK. Do not re-add a bare "models/" rule above.
 
 # Android / Gradle build & IDE artifacts
 android/.gradle/
@@ -15,6 +17,8 @@ android/.idea/
 android/local.properties
 android/build/
 android/app/build/
+android/.kotlin/
+dist/
 *.apk
 *.aab
 *.iml
